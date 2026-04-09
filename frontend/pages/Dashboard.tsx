@@ -23,12 +23,17 @@ export const Dashboard: React.FC<DashboardProps> = ({ isLoading: parentLoading }
     loadStats();
   }, []);
   const loading = isLoading || parentLoading;
-  const totalScraped = stats?.total ?? 0;
+  const totalCarriers = stats?.total ?? 0;
   const activeCarriers = stats?.active_carriers ?? 0;
   const brokers = stats?.brokers ?? 0;
   const emailRate = stats?.email_rate ?? '0';
   const notAuthorized = stats?.not_authorized ?? 0;
   const other = stats?.other ?? 0;
+  const withInsurance = stats?.with_insurance ?? 0;
+  const withInspections = stats?.with_inspections ?? 0;
+  
+  // Total in DB should be sum of all records across all tables
+  const totalScraped = totalCarriers + withInsurance + withInspections;
   const entityData = [
     { name: 'Authorized', value: activeCarriers, color: '#4ade80' },
     { name: 'Not Auth', value: notAuthorized, color: '#f87171' },
@@ -99,19 +104,19 @@ export const Dashboard: React.FC<DashboardProps> = ({ isLoading: parentLoading }
           <div className="space-y-4">
             <div className="flex justify-between items-center p-3 bg-slate-900/50 rounded-xl">
               <span className="text-slate-400 text-sm">With Safety Rating</span>
-              <span className="text-white font-bold">{stats?.with_safety_rating ?? 0}</span>
+              <span className="text-white font-bold">{(stats?.with_safety_rating ?? 0).toLocaleString()}</span>
             </div>
             <div className="flex justify-between items-center p-3 bg-slate-900/50 rounded-xl">
               <span className="text-slate-400 text-sm">With Insurance</span>
-              <span className="text-white font-bold">{stats?.with_insurance ?? 0}</span>
+              <span className="text-white font-bold">{(stats?.with_insurance ?? 0).toLocaleString()}</span>
             </div>
             <div className="flex justify-between items-center p-3 bg-slate-900/50 rounded-xl">
               <span className="text-slate-400 text-sm">With Inspections</span>
-              <span className="text-white font-bold">{stats?.with_inspections ?? 0}</span>
+              <span className="text-white font-bold">{(stats?.with_inspections ?? 0).toLocaleString()}</span>
             </div>
             <div className="flex justify-between items-center p-3 bg-slate-900/50 rounded-xl">
               <span className="text-slate-400 text-sm">With Crashes</span>
-              <span className="text-white font-bold">{stats?.with_crashes ?? 0}</span>
+              <span className="text-white font-bold">{(stats?.with_crashes ?? 0).toLocaleString()}</span>
             </div>
           </div>
         </div>

@@ -2,38 +2,38 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Search, Eye, X, MapPin, Phone, Mail, Hash, Truck, Calendar, ShieldCheck, Download, ShieldAlert, Activity, Info, Globe, Map as MapIcon, Boxes, Shield, ExternalLink, CheckCircle2, AlertTriangle, Zap, Loader2, ChevronDown, ChevronUp, Copy, Check, Database } from 'lucide-react';
 import { CarrierData, InsuranceHistoryFiling } from '../types';
 import { downloadCSV } from '../services/mockService';
-import { fetchCarriersFromSupabase, getCarrierCountFromSupabase, CarrierFiltersSupabase } from '../services/supabaseClient';
+import { fetchCarriersFromBackend, getCarrierCountFromBackend, CarrierFilters, fetchInsuranceHistory, fetchInspections, fetchDashboardStatsFromBackend } from '../services/backendApiService';
 interface CarrierSearchProps {
   onNavigateToInsurance: () => void;
 }
 const US_STATES = [
-  'AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA',
-  'HI','ID','IL','IN','IA','KS','KY','LA','ME','MD',
-  'MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ',
-  'NM','NY','NC','ND','OH','OK','OR','PA','RI','SC',
-  'SD','TN','TX','UT','VT','VA','WA','WV','WI','WY','DC'
+  'AL', 'AK', 'AZ', 'AR', 'CA', 'CO', 'CT', 'DE', 'FL', 'GA',
+  'HI', 'ID', 'IL', 'IN', 'IA', 'KS', 'KY', 'LA', 'ME', 'MD',
+  'MA', 'MI', 'MN', 'MS', 'MO', 'MT', 'NE', 'NV', 'NH', 'NJ',
+  'NM', 'NY', 'NC', 'ND', 'OH', 'OK', 'OR', 'PA', 'RI', 'SC',
+  'SD', 'TN', 'TX', 'UT', 'VT', 'VA', 'WA', 'WV', 'WI', 'WY', 'DC'
 ];
 const OPERATION_CLASSIFICATIONS = [
-  'Auth. For Hire','Exempt For Hire','Private(Property)',
-  'Private(Passenger)','Migrant','U.S. Mail','Federal Government',
-  'State Government','Local Government','Indian Tribe'
+  'Auth. For Hire', 'Exempt For Hire', 'Private(Property)',
+  'Private(Passenger)', 'Migrant', 'U.S. Mail', 'Federal Government',
+  'State Government', 'Local Government', 'Indian Tribe'
 ];
 const CARRIER_OPERATIONS = [
-  'Interstate','Intrastate Only (HM)','Intrastate Only (Non-HM)'
+  'Interstate', 'Intrastate Only (HM)', 'Intrastate Only (Non-HM)'
 ];
 const CARGO_TYPES = [
-  'General Freight','Household Goods','Metal: Sheets, Coils, Rolls',
-  'Motor Vehicles','Drive/Tow Away','Logs, Poles, Beams, Lumber',
-  'Building Materials','Mobile Homes','Machinery, Large Objects',
-  'Fresh Produce','Liquids/Gases','Intermodal Cont.',
-  'Passengers','Oilfield Equipment','Livestock',
-  'Grain, Feed, Hay','Coal/Coke','Meat',
-  'Garbage/Refuse','US Mail','Chemicals',
-  'Commodities Dry Bulk','Refrigerated Food','Beverages',
-  'Paper Products','Utilities','Agricultural/Farm Supplies',
-  'Construction','Water Well','Other'
+  'General Freight', 'Household Goods', 'Metal: Sheets, Coils, Rolls',
+  'Motor Vehicles', 'Drive/Tow Away', 'Logs, Poles, Beams, Lumber',
+  'Building Materials', 'Mobile Homes', 'Machinery, Large Objects',
+  'Fresh Produce', 'Liquids/Gases', 'Intermodal Cont.',
+  'Passengers', 'Oilfield Equipment', 'Livestock',
+  'Grain, Feed, Hay', 'Coal/Coke', 'Meat',
+  'Garbage/Refuse', 'US Mail', 'Chemicals',
+  'Commodities Dry Bulk', 'Refrigerated Food', 'Beverages',
+  'Paper Products', 'Utilities', 'Agricultural/Farm Supplies',
+  'Construction', 'Water Well', 'Other'
 ];
-const INSURANCE_REQUIRED_TYPES = ['BI&PD','CARGO','BOND','TRUST FUND'];
+const INSURANCE_REQUIRED_TYPES = ['BI&PD', 'CARGO', 'BOND', 'TRUST FUND'];
 
 const INSURANCE_COMPANIES = [
   'GREAT WEST CASUALTY',
@@ -148,22 +148,26 @@ const MinMaxInputs: React.FC<{
   </div>
 );
 export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsurance }) => {
-  
+
   const [carriers, setCarriers] = useState<CarrierData[]>([]);
   const [totalCount, setTotalCount] = useState(0);
+  const [grandTotal, setGrandTotal] = useState(0);
   const [filteredCount, setFilteredCount] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
-  
-  const PAGE_SIZE = 200;
+
+  const PAGE_SIZE = 50;
   const [currentPage, setCurrentPage] = useState(0);
   const [mcSearchTerm, setMcSearchTerm] = useState('');
   const [nameSearchTerm, setNameSearchTerm] = useState('');
+  const [displayTab, setDisplayTab] = useState<'all' | 'insurance' | 'inspections' | 'safety'>('all');
   const [selectedDot, setSelectedDot] = useState<string | null>(null);
   const [showFilters, setShowFilters] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'inspections' | 'crashes'>('inspections');
   const [expandedInspection, setExpandedInspection] = useState<string | null>(null);
   const [activeInsurance, setActiveInsurance] = useState<InsuranceHistoryFiling[]>([]);
+  const [backendInspections, setBackendInspections] = useState<any[]>([]);
+  const [isDetailLoading, setIsDetailLoading] = useState(false);
   const [filters, setFilters] = useState({
     entityType: '',
     active: '',
@@ -213,23 +217,64 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
     const { name, value } = e.target;
     setFilters(prev => ({ ...prev, [name]: value }));
   };
-  
+
   useEffect(() => {
-    getCarrierCountFromSupabase().then(setTotalCount);
+    getCarrierCountFromBackend().then(setTotalCount);
+    
+    // Fetch dashboard stats to get the grand total (carriers + insurance + inspections)
+    fetchDashboardStatsFromBackend().then(stats => {
+      const sum = (stats.total || 0) + (stats.with_insurance || 0) + (stats.with_inspections || 0);
+      setGrandTotal(sum);
+    });
+
     loadCarriers({});
   }, []);
+
+  // VIP: Debounced auto-search — fires 400ms after user stops typing
   useEffect(() => {
-    if (selectedDot) {
-      const carrier = carriers.find(c => c.dotNumber === selectedDot);
-      setActiveInsurance(carrier?.insuranceHistoryFilings || []);
-    } else {
-      setActiveInsurance([]);
-    }
+    const timer = setTimeout(() => {
+      applyFilters();
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [mcSearchTerm, nameSearchTerm]);
+
+  useEffect(() => {
+    const loadDetails = async () => {
+      if (selectedDot) {
+        setIsDetailLoading(true);
+        try {
+          const carrier = carriers.find(c => c.dotNumber === selectedDot);
+          // Fetch insurance from history table (CSV data)
+          if (carrier?.mcNumber) {
+            const history = await fetchInsuranceHistory(carrier.mcNumber);
+            if (history.length > 0) {
+              setActiveInsurance(history as any);
+            } else {
+              setActiveInsurance(carrier?.insuranceHistoryFilings || []);
+            }
+          } else {
+            setActiveInsurance(carrier?.insuranceHistoryFilings || []);
+          }
+
+          // Fetch inspections from backend table (the massive CSV)
+          const insps = await fetchInspections(selectedDot);
+          setBackendInspections(insps);
+        } catch (error) {
+          console.error("Error loading carrier details:", error);
+        } finally {
+          setIsDetailLoading(false);
+        }
+      } else {
+        setActiveInsurance([]);
+        setBackendInspections([]);
+      }
+    };
+    loadDetails();
   }, [selectedDot, carriers]);
-  const loadCarriers = async (f: CarrierFiltersSupabase, page = 0) => {
+  const loadCarriers = async (f: CarrierFilters, page = 0) => {
     setIsLoading(true);
     try {
-      const result = await fetchCarriersFromSupabase({ ...f, limit: PAGE_SIZE, offset: page * PAGE_SIZE });
+      const result = await fetchCarriersFromBackend({ ...f, limit: PAGE_SIZE, offset: page * PAGE_SIZE });
       setCarriers(result.data);
       setCurrentPage(page);
       setFilteredCount(result.filtered_count);
@@ -237,18 +282,18 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
       setIsLoading(false);
     }
   };
-  const buildFilters = useCallback((): CarrierFiltersSupabase => {
-    const f: CarrierFiltersSupabase = {};
+  const buildFilters = useCallback((): CarrierFilters => {
+    const f: CarrierFilters = {};
     if (mcSearchTerm.trim()) f.mcNumber = mcSearchTerm.trim();
     if (nameSearchTerm.trim()) f.legalName = nameSearchTerm.trim();
     if (filters.dot.trim()) f.dotNumber = filters.dot.trim();
     if (filters.entityType) f.entityType = filters.entityType;
     if (filters.active) f.active = filters.active;
-    if (filters.state.length > 0) f.state = filters.state.join('|'); 
+    if (filters.state.length > 0) f.state = filters.state.join('|');
     if (filters.hasEmail) f.hasEmail = filters.hasEmail;
     if (filters.hasBoc3) f.hasBoc3 = filters.hasBoc3;
     if (filters.hasCompanyRep) f.hasCompanyRep = filters.hasCompanyRep;
-    
+
     if (filters.yearsInBusinessMin !== '') f.yearsInBusinessMin = parseInt(filters.yearsInBusinessMin);
     if (filters.yearsInBusinessMax !== '') f.yearsInBusinessMax = parseInt(filters.yearsInBusinessMax);
     if (filters.powerUnitsMin !== '') f.powerUnitsMin = parseInt(filters.powerUnitsMin);
@@ -259,7 +304,7 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
     if (filters.insEffectiveDateTo) f.insEffectiveDateTo = filters.insEffectiveDateTo;
     if (filters.bipdMin !== '') f.bipdMin = parseInt(filters.bipdMin);
     if (filters.bipdMax !== '') f.bipdMax = parseInt(filters.bipdMax);
-    
+
     if (filters.oosMin !== '') f.oosMin = parseInt(filters.oosMin);
     if (filters.oosMax !== '') f.oosMax = parseInt(filters.oosMax);
     if (filters.crashesMin !== '') f.crashesMin = parseInt(filters.crashesMin);
@@ -287,7 +332,7 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
     if (filters.trustFundOnFile) f.trustFundOnFile = filters.trustFundOnFile;
     if (filters.insCancellationDateFrom) f.insCancellationDateFrom = filters.insCancellationDateFrom;
     if (filters.insCancellationDateTo) f.insCancellationDateTo = filters.insCancellationDateTo;
-    
+
     return f;
   }, [mcSearchTerm, nameSearchTerm, filters]);
   const applyFilters = () => loadCarriers(buildFilters(), 0);
@@ -325,7 +370,7 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
           <h1 className="text-2xl md:text-3xl font-extrabold text-white mb-1 tracking-tight">Carrier Database</h1>
           <p className="text-slate-400 text-sm">
             Showing <span className="text-indigo-400 font-bold">{carriers.length}</span> records
-            {filteredCount > 0 && <span className="text-white font-bold"> of {filteredCount.toLocaleString()} total</span>}
+            <span className="text-white font-bold"> of {(grandTotal || filteredCount).toLocaleString()} total</span>
           </p>
         </div>
         <div className="flex gap-3 w-full md:w-auto">
@@ -561,6 +606,33 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
           </div>
         </div>
       )}
+      <div className="flex bg-slate-800/50 p-1 rounded-2xl mb-4 self-start border border-slate-700/30">
+        <button 
+          onClick={() => setDisplayTab('all')}
+          className={`px-6 py-2 rounded-xl text-xs font-black uppercase tracking-widest transition-all ${displayTab === 'all' ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400 hover:text-slate-200'}`}
+        >
+          All Records
+        </button>
+        <button 
+          onClick={() => setDisplayTab('insurance')}
+          className={`px-6 py-2 rounded-xl text-xs font-black uppercase tracking-widest transition-all ${displayTab === 'insurance' ? 'bg-emerald-600 text-white shadow-lg' : 'text-slate-400 hover:text-slate-200'}`}
+        >
+          With Insurance
+        </button>
+        <button 
+          onClick={() => setDisplayTab('inspections')}
+          className={`px-6 py-2 rounded-xl text-xs font-black uppercase tracking-widest transition-all ${displayTab === 'inspections' ? 'bg-blue-600 text-white shadow-lg' : 'text-slate-400 hover:text-slate-200'}`}
+        >
+          With Inspections
+        </button>
+        <button 
+          onClick={() => setDisplayTab('safety')}
+          className={`px-6 py-2 rounded-xl text-xs font-black uppercase tracking-widest transition-all ${displayTab === 'safety' ? 'bg-amber-600 text-white shadow-lg' : 'text-slate-400 hover:text-slate-200'}`}
+        >
+          With Safety
+        </button>
+      </div>
+
       <div className="flex-1 bg-slate-900/40 border border-slate-700/50 rounded-3xl overflow-hidden flex flex-col shadow-inner min-h-0">
         <div className="overflow-auto custom-scrollbar flex-1">
           <table className="w-full text-left text-sm text-slate-300">
@@ -570,7 +642,7 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
                 <th className="p-4 font-bold text-[10px] uppercase tracking-widest text-slate-500">Legal Name</th>
                 <th className="p-4 font-bold text-[10px] uppercase tracking-widest text-slate-500">DOT Number</th>
                 <th className="p-4 font-bold text-[10px] uppercase tracking-widest text-slate-500">Status</th>
-                <th className="p-4 font-bold text-[10px] uppercase tracking-widest text-slate-500">Entity</th>
+                <th className="p-4 font-bold text-[10px] uppercase tracking-widest text-slate-500">Entities</th>
                 <th className="p-4 font-bold text-[10px] uppercase tracking-widest text-slate-500 text-right">View</th>
               </tr>
             </thead>
@@ -582,15 +654,25 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
                     <p className="text-slate-400 text-sm">Loading carriers...</p>
                   </td>
                 </tr>
-              ) : carriers.length === 0 ? (
+              ) : carriers.filter(c => {
+                if (displayTab === 'insurance') return (c.insuranceHistoryFilings && c.insuranceHistoryFilings.length > 0);
+                if (displayTab === 'inspections') return (c.inspections && c.inspections.length > 0);
+                if (displayTab === 'safety') return (c.basicScores && c.basicScores.length > 0) || (c.oosRates && Object.keys(c.oosRates).length > 0);
+                return true;
+              }).length === 0 ? (
                 <tr>
                   <td colSpan={6} className="text-center py-20">
                     <Database className="w-10 h-10 text-slate-700 mx-auto mb-3" />
-                    <p className="text-slate-500 text-sm">No results found. Try adjusting your filters.</p>
+                    <p className="text-slate-500 text-sm">No results in this category. Try adjusting filters or switching tabs.</p>
                   </td>
                 </tr>
               ) : (
-                carriers.map((carrier, idx) => (
+                carriers.filter(c => {
+                  if (displayTab === 'insurance') return (c.insuranceHistoryFilings && c.insuranceHistoryFilings.length > 0);
+                  if (displayTab === 'inspections') return (c.inspections && c.inspections.length > 0);
+                  if (displayTab === 'safety') return (c.basicScores && c.basicScores.length > 0) || (c.oosRates && Object.keys(c.oosRates).length > 0);
+                  return true;
+                }).map((carrier, idx) => (
                   <tr key={idx} className="hover:bg-indigo-500/5 transition-colors group cursor-pointer" onClick={() => setSelectedDot(carrier.dotNumber)}>
                     <td className="p-4 font-mono text-indigo-400 font-bold">{carrier.mcNumber}</td>
                     <td className="p-4">
@@ -603,9 +685,20 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
                       </span>
                     </td>
                     <td className="p-4">
-                      <span className={`text-[10px] px-2 py-0.5 rounded-full font-black tracking-tight border ${carrier.entityType?.toUpperCase().includes('BROKER') ? 'bg-orange-500/10 text-orange-400 border-orange-500/20' : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'}`}>
-                        {carrier.entityType?.toUpperCase().includes('BROKER') ? 'BROKER' : 'CARRIER'}
-                      </span>
+                      <div className="flex flex-wrap gap-1">
+                        <span className={`text-[9px] px-1.5 py-0.5 rounded-md font-black tracking-tight border ${carrier.entityType?.toUpperCase().includes('BROKER') ? 'bg-orange-500/10 text-orange-400 border-orange-500/20' : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'}`}>
+                          {carrier.entityType?.toUpperCase().includes('BROKER') ? 'BROKER' : 'CARRIER'}
+                        </span>
+                        {(carrier.insuranceHistoryFilings && carrier.insuranceHistoryFilings.length > 0) && (
+                          <span className="text-[9px] px-1.5 py-0.5 rounded-md font-black tracking-tight border bg-blue-500/10 text-blue-400 border-blue-500/20">INSURANCE</span>
+                        )}
+                        {(carrier.inspections && carrier.inspections.length > 0) && (
+                          <span className="text-[9px] px-1.5 py-0.5 rounded-md font-black tracking-tight border bg-purple-500/10 text-purple-400 border-purple-500/20">INSPECTIONS</span>
+                        )}
+                        {((carrier.basicScores && carrier.basicScores.length > 0) || (carrier.oosRates && Object.keys(carrier.oosRates).length > 0)) && (
+                          <span className="text-[9px] px-1.5 py-0.5 rounded-md font-black tracking-tight border bg-amber-500/10 text-amber-400 border-amber-500/20">SAFETY</span>
+                        )}
+                      </div>
                     </td>
                     <td className="p-4 text-right">
                       <button
@@ -622,7 +715,7 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
           </table>
         </div>
       </div>
-      
+
       {!isLoading && carriers.length > 0 && (
         <div className="flex items-center justify-between mt-3 px-2">
           <p className="text-xs text-white font-bold">
@@ -661,9 +754,9 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
                       {selectedCarrier.status?.includes('NOT AUTHORIZED') ? 'Unauthorized' : 'Active Authority'}
                     </span>
                   </div>
-                  
+
                   <div className="flex items-center gap-2 mt-2">
-                    <button 
+                    <button
                       onClick={() => handleCopy(selectedCarrier.dotNumber, 'dot')}
                       className="bg-[#10B981] hover:bg-[#059669] text-white rounded-lg px-3 py-1.5 flex items-center gap-2 transition-all active:scale-95 shadow-md"
                     >
@@ -672,7 +765,7 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
                       </span>
                       {copiedField === 'dot' ? <Check size={12} className="text-white" /> : <Copy size={12} className="text-white/60" />}
                     </button>
-                    <button 
+                    <button
                       onClick={() => handleCopy(selectedCarrier.mcNumber || '', 'mc')}
                       className="bg-[#10B981] hover:bg-[#059669] text-white rounded-lg px-3 py-1.5 flex items-center gap-2 transition-all active:scale-95 shadow-md"
                     >
@@ -935,13 +1028,13 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
                     <h4 className="text-xl font-black uppercase tracking-tight">Inspections & Crashes</h4>
                   </div>
                   <div className="flex bg-slate-100 p-1 rounded-xl mb-6">
-                    <button 
+                    <button
                       onClick={() => setActiveTab('inspections')}
                       className={`flex-1 py-2 rounded-lg text-sm font-bold transition-all ${activeTab === 'inspections' ? 'bg-white shadow-sm text-slate-900' : 'text-slate-500 hover:text-slate-700'}`}
                     >
                       Inspections
                     </button>
-                    <button 
+                    <button
                       onClick={() => setActiveTab('crashes')}
                       className={`flex-1 py-2 rounded-lg text-sm font-bold transition-all ${activeTab === 'crashes' ? 'bg-white shadow-sm text-slate-900' : 'text-slate-500 hover:text-slate-700'}`}
                     >
@@ -951,18 +1044,30 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
                   <div className="grid grid-cols-4 gap-4 mb-6">
                     <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100 text-center">
                       <span className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Total</span>
-                      <span className="text-xl font-black">{activeTab === 'inspections' ? selectedCarrier.inspections?.length || 0 : selectedCarrier.crashes?.length || 0}</span>
+                      <span className="text-xl font-black">
+                        {activeTab === 'inspections'
+                          ? (backendInspections.length > 0 ? backendInspections.length : (selectedCarrier.inspections?.length || 0))
+                          : (selectedCarrier.crashes?.length || 0)}
+                      </span>
                     </div>
                     <div className="bg-blue-50 p-4 rounded-2xl border border-blue-100 text-center">
                       <span className="text-[10px] font-bold text-blue-400 uppercase block mb-1">Violations</span>
                       <span className="text-xl font-black text-blue-600">
-                        {selectedCarrier.inspections?.reduce((acc, curr) => acc + (curr.violationList?.length || 0), 0) || 0}
+                        {activeTab === 'inspections'
+                          ? (backendInspections.length > 0
+                            ? backendInspections.reduce((acc, curr) => acc + (curr.basic_viol ? 1 : 0), 0)
+                            : (selectedCarrier.inspections?.reduce((acc, curr) => acc + (curr.violationList?.length || 0), 0) || 0))
+                          : 0}
                       </span>
                     </div>
                     <div className="bg-red-50 p-4 rounded-2xl border border-red-100 text-center">
                       <span className="text-[10px] font-bold text-red-400 uppercase block mb-1">OOS</span>
                       <span className="text-xl font-black text-red-600">
-                        {selectedCarrier.inspections?.reduce((acc, curr) => acc + (curr.oosViolations || 0), 0) || 0}
+                        {activeTab === 'inspections'
+                          ? (backendInspections.length > 0
+                            ? backendInspections.reduce((acc, curr) => acc + (parseInt(curr.oos_total) || 0), 0)
+                            : (selectedCarrier.inspections?.reduce((acc, curr) => acc + (curr.oosViolations || 0), 0) || 0))
+                          : 0}
                       </span>
                     </div>
                     <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100 text-center">
@@ -971,77 +1076,145 @@ export const CarrierSearch: React.FC<CarrierSearchProps> = ({ onNavigateToInsura
                     </div>
                   </div>
                   <div className="space-y-3 max-h-[400px] overflow-y-auto custom-scrollbar pr-2">
-                    {activeTab === 'inspections' ? (
-                      selectedCarrier.inspections?.map((insp, i) => (
-                        <div key={i} className="border border-slate-100 rounded-2xl overflow-hidden group">
-                          <div 
-                            className="p-4 flex justify-between items-center cursor-pointer hover:bg-slate-50 transition-colors"
-                            onClick={() => setExpandedInspection(expandedInspection === insp.reportNumber ? null : insp.reportNumber)}
-                          >
-                            <div>
-                              <p className="text-sm font-black">{insp.date}</p>
-                              <p className="text-[11px] text-slate-500">{insp.location}</p>
+                    {isDetailLoading ? (
+                      <div className="flex flex-col items-center justify-center py-10">
+                        <Loader2 className="w-6 h-6 animate-spin text-indigo-500 mb-2" />
+                        <p className="text-xs text-slate-400">Loading records...</p>
+                      </div>
+                    ) : activeTab === 'inspections' ? (
+                      backendInspections.length > 0 ? (
+                        backendInspections.map((insp, i) => (
+                          <div key={i} className="border border-slate-100 rounded-2xl overflow-hidden group">
+                            <div
+                              className="p-4 flex justify-between items-center cursor-pointer hover:bg-slate-50 transition-colors"
+                              onClick={() => setExpandedInspection(expandedInspection === insp.report_number ? null : insp.report_number)}
+                            >
+                              <div>
+                                <p className="text-sm font-black">{insp.insp_date}</p>
+                                <p className="text-[11px] text-slate-500">{insp.report_state} | Level {insp.insp_level_id}</p>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                {insp.basic_viol == '1' && (
+                                  <span className="bg-amber-100 text-amber-700 px-2 py-0.5 rounded-lg text-[10px] font-black">
+                                    Violation
+                                  </span>
+                                )}
+                                {(parseInt(insp.oos_total) > 0) && (
+                                  <span className="bg-red-100 text-red-700 px-2 py-0.5 rounded-lg text-[10px] font-black">OOS</span>
+                                )}
+                                {expandedInspection === insp.report_number ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                              </div>
                             </div>
-                            <div className="flex items-center gap-2">
-                              {insp.violationList?.length > 0 && (
-                                <span className="bg-amber-100 text-amber-700 px-2 py-0.5 rounded-lg text-[10px] font-black">
-                                  {insp.violationList.length} Violations
-                                </span>
-                              )}
-                              {insp.oosViolations > 0 && (
-                                <span className="bg-red-100 text-red-700 px-2 py-0.5 rounded-lg text-[10px] font-black">OOS</span>
-                              )}
-                              {expandedInspection === insp.reportNumber ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-                            </div>
-                          </div>
-                          
-                          {expandedInspection === insp.reportNumber && (
-                            <div className="px-4 pb-4 pt-4 border-t border-slate-100 bg-[#F8F9FA]">
-                              <div className="grid grid-cols-3 grid-rows-2 gap-y-4 gap-x-6 mb-6">
-                                <div className="flex flex-col gap-1">
-                                  <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)]">Report #:</span>
-                                  <span className="text-[14px] leading-[20px] font-medium text-[oklch(0.372_0.044_257.287)]">{insp.reportNumber}</span>
+
+                            {expandedInspection === insp.report_number && (
+                              <div className="px-4 pb-4 pt-4 border-t border-slate-100 bg-[#F8F9FA]">
+                                <div className="grid grid-cols-2 gap-4 mb-4">
+                                  <div className="flex flex-col gap-1">
+                                    <span className="text-[10px] font-bold text-slate-400 uppercase">Report #</span>
+                                    <span className="text-xs font-bold text-slate-700">{insp.report_number}</span>
+                                  </div>
+                                  <div className="flex flex-col gap-1">
+                                    <span className="text-[10px] font-bold text-slate-400 uppercase">Unit Type</span>
+                                    <span className="text-xs font-bold text-slate-700">{insp.unit_type_desc}</span>
+                                  </div>
+                                  <div className="flex flex-col gap-1">
+                                    <span className="text-[10px] font-bold text-slate-400 uppercase">VIN</span>
+                                    <span className="text-xs font-bold text-slate-700">{insp.vin || 'N/A'}</span>
+                                  </div>
+                                  <div className="flex flex-col gap-1">
+                                    <span className="text-[10px] font-bold text-slate-400 uppercase">License</span>
+                                    <span className="text-xs font-bold text-slate-700">{insp.unit_license} ({insp.unit_license_state})</span>
+                                  </div>
                                 </div>
-                                <div className="flex flex-col gap-1">
-                                  <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)]">Location:</span>
-                                  <span className="text-[14px] leading-[20px] font-medium text-[oklch(0.372_0.044_257.287)]">{insp.location}</span>
-                                </div>
-                                <div className="flex flex-col gap-1">
-                                  <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)]">OOS Violations:</span>
-                                  <span className="text-[14px] leading-[20px] font-medium text-[oklch(0.372_0.044_257.287)]">{insp.oosViolations}</span>
-                                </div>
-                                <div className="flex flex-col gap-1">
-                                  <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)]">Driver Violations:</span>
-                                  <span className="text-[14px] leading-[20px] font-medium text-[oklch(0.372_0.044_257.287)]">{insp.driverViolations}</span>
-                                </div>
-                                <div className="flex flex-col gap-1">
-                                  <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)]">Vehicle Violations:</span>
-                                  <span className="text-[14px] leading-[20px] font-medium text-[oklch(0.372_0.044_257.287)]">{insp.vehicleViolations}</span>
-                                </div>
-                                <div className="flex flex-col gap-1">
-                                  <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)]">Hazmat Violations:</span>
-                                  <span className="text-[14px] leading-[20px] font-medium text-[oklch(0.372_0.044_257.287)]">{insp.hazmatViolations}</span>
+                                <div className="grid grid-cols-3 gap-2 text-center">
+                                  <div className="bg-white p-2 rounded-xl border border-slate-100">
+                                    <span className="text-[9px] font-bold text-slate-400 uppercase block">Vehicle OOS</span>
+                                    <span className="text-sm font-black">{insp.vehicle_oos_total}</span>
+                                  </div>
+                                  <div className="bg-white p-2 rounded-xl border border-slate-100">
+                                    <span className="text-[9px] font-bold text-slate-400 uppercase block">Driver OOS</span>
+                                    <span className="text-sm font-black">{insp.driver_oos_total}</span>
+                                  </div>
+                                  <div className="bg-white p-2 rounded-xl border border-slate-100">
+                                    <span className="text-[9px] font-bold text-slate-400 uppercase block">Hazmat OOS</span>
+                                    <span className="text-sm font-black">{insp.hazmat_oos_total}</span>
+                                  </div>
                                 </div>
                               </div>
-                              {insp.violationList?.length > 0 && (
-                                <div className="space-y-2 mt-4 pt-4 border-t border-slate-200">
-                                  <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)] uppercase tracking-wider">Violation Details</span>
-                                  {insp.violationList.map((v: any, vi: number) => (
-                                    <div key={vi} className="bg-white p-3 rounded-xl border border-slate-200 text-[11px] relative group/viol shadow-sm">
-                                      <div className="flex justify-between font-bold mb-1">
-                                        <span className="text-blue-600">{v.label}</span>
-                                        <span className="text-slate-400">Weight: {v.weight}</span>
-                                      </div>
-                                      <p className="text-slate-600 leading-relaxed">{v.description}</p>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
+                            )}
+                          </div>
+                        ))
+                      ) : (
+                        selectedCarrier.inspections?.map((insp, i) => (
+                          <div key={i} className="border border-slate-100 rounded-2xl overflow-hidden group">
+                            <div
+                              className="p-4 flex justify-between items-center cursor-pointer hover:bg-slate-50 transition-colors"
+                              onClick={() => setExpandedInspection(expandedInspection === insp.reportNumber ? null : insp.reportNumber)}
+                            >
+                              <div>
+                                <p className="text-sm font-black">{insp.date}</p>
+                                <p className="text-[11px] text-slate-500">{insp.location}</p>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                {insp.violationList?.length > 0 && (
+                                  <span className="bg-amber-100 text-amber-700 px-2 py-0.5 rounded-lg text-[10px] font-black">
+                                    {insp.violationList.length} Violations
+                                  </span>
+                                )}
+                                {insp.oosViolations > 0 && (
+                                  <span className="bg-red-100 text-red-700 px-2 py-0.5 rounded-lg text-[10px] font-black">OOS</span>
+                                )}
+                                {expandedInspection === insp.reportNumber ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                              </div>
                             </div>
-                          )}
-                        </div>
-                      ))
-                    ) : (
+
+                            {expandedInspection === insp.reportNumber && (
+                              <div className="px-4 pb-4 pt-4 border-t border-slate-100 bg-[#F8F9FA]">
+                                <div className="grid grid-cols-3 grid-rows-2 gap-y-4 gap-x-6 mb-6">
+                                  <div className="flex flex-col gap-1">
+                                    <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)]">Report #:</span>
+                                    <span className="text-[14px] leading-[20px] font-medium text-[oklch(0.372_0.044_257.287)]">{insp.reportNumber}</span>
+                                  </div>
+                                  <div className="flex flex-col gap-1">
+                                    <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)]">Location:</span>
+                                    <span className="text-[14px] leading-[20px] font-medium text-[oklch(0.372_0.044_257.287)]">{insp.location}</span>
+                                  </div>
+                                  <div className="flex flex-col gap-1">
+                                    <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)]">OOS Violations:</span>
+                                    <span className="text-[14px] leading-[20px] font-medium text-[oklch(0.372_0.044_257.287)]">{insp.oosViolations}</span>
+                                  </div>
+                                  <div className="flex flex-col gap-1">
+                                    <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)]">Driver Violations:</span>
+                                    <span className="text-[14px] leading-[20px] font-medium text-[oklch(0.372_0.044_257.287)]">{insp.driverViolations}</span>
+                                  </div>
+                                  <div className="flex flex-col gap-1">
+                                    <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)]">Vehicle Violations:</span>
+                                    <span className="text-[14px] leading-[20px] font-medium text-[oklch(0.372_0.044_257.287)]">{insp.vehicleViolations}</span>
+                                  </div>
+                                  <div className="flex flex-col gap-1">
+                                    <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)]">Hazmat Violations:</span>
+                                    <span className="text-[14px] leading-[20px] font-medium text-[oklch(0.372_0.044_257.287)]">{insp.hazmatViolations}</span>
+                                  </div>
+                                </div>
+                                {insp.violationList?.length > 0 && (
+                                  <div className="space-y-2 mt-4 pt-4 border-t border-slate-200">
+                                    <span className="text-[12px] leading-[16px] font-normal text-[oklch(0.554_0.046_257.417)] uppercase tracking-wider">Violation Details</span>
+                                    {insp.violationList.map((v: any, vi: number) => (
+                                      <div key={vi} className="bg-white p-3 rounded-xl border border-slate-200 text-[11px] relative group/viol shadow-sm">
+                                        <div className="flex justify-between font-bold mb-1">
+                                          <span className="text-blue-600">{v.label}</span>
+                                          <span className="text-slate-400">Weight: {v.weight}</span>
+                                        </div>
+                                        <p className="text-slate-600 leading-relaxed">{v.description}</p>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        ))
+                      )) : (
                       selectedCarrier.crashes?.map((crash: any, i: number) => (
                         <div key={i} className="p-4 border border-slate-100 rounded-2xl flex justify-between items-center">
                           <div>

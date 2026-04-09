@@ -33,7 +33,7 @@ from app.database import (
     get_fmcsa_extracted_dates, get_fmcsa_categories, delete_fmcsa_entries_before_date,
     save_new_venture_entries, fetch_new_ventures, fetch_new_venture_by_id,
     get_new_venture_count, get_new_venture_scraped_dates, delete_new_venture,
-    fetch_insurance_history,
+    fetch_insurance_history, fetch_inspections,
 )
 @asynccontextmanager
 async def lifespan(application: FastAPI):
@@ -52,12 +52,16 @@ _PUBLIC_PATHS: set[str] = {
     "/api/auth/login",
     "/api/auth/register",
     "/api/blocked-ips/check",
+    "/api/carriers",
+    "/api/carriers/count",
+    "/api/carriers/dashboard-stats",
 }
 _PUBLIC_PREFIXES: tuple[str, ...] = (
     "/docs",
     "/redoc",
     "/openapi.json",
     "/api/blocked-ips/check/",
+    "/api/carriers/",
 )
 def _get_request_ip(request: Request) -> str:
     forwarded = request.headers.get("x-forwarded-for", "")
@@ -783,3 +787,8 @@ async def api_delete_new_venture(record_id: str, request: Request):
 async def api_get_insurance_history(mc_number: str):
     policies = await fetch_insurance_history(mc_number)
     return {"success": True, "mc_number": mc_number, "policies": policies, "count": len(policies)}
+
+@app.get("/api/carriers/{dot_number}/inspections")
+async def api_get_inspections(dot_number: str):
+    inspections = await fetch_inspections(dot_number)
+    return {"success": True, "dot_number": dot_number, "inspections": inspections, "count": len(inspections)}

@@ -1,7 +1,7 @@
 import { CarrierData, InsurancePolicy, BasicScore, OosRate } from '../types';
 import { getToken } from './backendApiService';
 
-const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:3001';
+const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || '';
 
 function authHeadersGet(): Record<string, string> {
   const token = getToken();

@@ -22,13 +22,14 @@ cd backed || exit
 # Create venv if missing
 if [ ! -d ".venv" ]; then
     echo "Creating virtual environment..."
-    python3 -m venv .venv
+    python -m venv .venv
 fi
 
 # Always check if we need to install dependencies (if curl_cffi or other key module is missing)
-if ! .venv/bin/python3 -c "import curl_cffi, fastapi, asyncpg" 2>/dev/null; then
+if ! .venv/bin/python -c "import curl_cffi, fastapi, asyncpg" 2>/dev/null; then
     echo "Dependencies missing or virtual environment empty. Installing now..."
     if command -v poetry &> /dev/null; then
+        poetry lock --no-update
         poetry install
     else
         # Install from requirements or common list if missing
@@ -47,7 +48,7 @@ else
     if [ -f ".venv/bin/uvicorn" ]; then
         .venv/bin/uvicorn app.main:app --reload --port 8000 &
     else
-        python3 -m uvicorn app.main:app --reload --port 8000 &
+        python -m uvicorn app.main:app --reload --port 8000 &
     fi
 fi
 BACKEND_PID=$!

@@ -406,6 +406,56 @@ CREATE TABLE IF NOT EXISTS insurance_history (
     effective_date VARCHAR(15),
     cancl_effective_date VARCHAR(15)
 );
+
+-- ============================================================================
+-- INSPECTIONS TABLE
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS inspections (
+    id SERIAL PRIMARY KEY,
+    unique_id VARCHAR(50),
+    report_number VARCHAR(50),
+    report_state VARCHAR(10),
+    dot_number VARCHAR(20),
+    insp_date VARCHAR(20),
+    insp_level_id VARCHAR(10),
+    county_code_state VARCHAR(50),
+    time_weight VARCHAR(10),
+    driver_oos_total VARCHAR(10),
+    vehicle_oos_total VARCHAR(10),
+    total_hazmat_sent VARCHAR(10),
+    oos_total VARCHAR(10),
+    hazmat_oos_total VARCHAR(10),
+    hazmat_placard_req VARCHAR(10),
+    unit_type_desc TEXT,
+    unit_make TEXT,
+    unit_license VARCHAR(50),
+    unit_license_state VARCHAR(10),
+    vin VARCHAR(50),
+    unit_decal_number VARCHAR(50),
+    unit_type_desc2 TEXT,
+    unit_make2 TEXT,
+    unit_license2 VARCHAR(50),
+    unit_license_state2 VARCHAR(10),
+    vin2 VARCHAR(50),
+    unit_decal_number2 VARCHAR(50),
+    unsafe_insp VARCHAR(10),
+    fatigued_insp VARCHAR(10),
+    dr_fitness_insp VARCHAR(10),
+    subt_alcohol_insp VARCHAR(10),
+    vh_maint_insp VARCHAR(10),
+    hm_insp VARCHAR(10),
+    basic_viol VARCHAR(10),
+    unsafe_viol VARCHAR(10),
+    fatigued_viol VARCHAR(10),
+    dr_fitness_viol VARCHAR(10),
+    subt_alcohol_viol VARCHAR(10),
+    vh_maint_viol VARCHAR(10),
+    hm_viol VARCHAR(10),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_inspections_dot_number ON inspections (dot_number);
+CREATE INDEX IF NOT EXISTS idx_inspections_report_number ON inspections (report_number);
 CREATE INDEX IF NOT EXISTS idx_insurance_history_docket ON insurance_history (docket_number);
 -- ============================================================================
 -- INITIAL DATA

@@ -1,4 +1,4 @@
-const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000';
+const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || '';
 
 const TOKEN_KEY = 'hussfix_token';
 
@@ -877,6 +877,19 @@ export const fetchInsuranceHistory = async (mcNumber: string): Promise<Insurance
     return data.policies || [];
   } catch (err: any) {
     console.error('Backend fetch insurance history error:', err);
+    return [];
+  }
+};
+
+export const fetchInspections = async (dotNumber: string): Promise<any[]> => {
+  try {
+    const response = await fetch(`${BACKEND_URL}/api/carriers/${dotNumber}/inspections`, {
+      headers: authHeadersGet(),
+    });
+    const data = await handleResponse(response);
+    return data.inspections || [];
+  } catch (err: any) {
+    console.error('Backend fetch inspections error:', err);
     return [];
   }
 };

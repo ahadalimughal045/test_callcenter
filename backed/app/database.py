@@ -17,6 +17,24 @@ _pool: Optional[asyncpg.Pool] = None
 
 
 _SCHEMA_SQL = """
+-- ── Helpers ────────────────────────────────────────────────────────────────
+CREATE OR REPLACE FUNCTION extract_state(addr TEXT) RETURNS TEXT AS $$
+DECLARE parts TEXT[];
+BEGIN
+    IF addr IS NULL THEN RETURN NULL; END IF;
+    parts := string_to_array(addr, ',');
+    IF array_length(parts, 1) < 2 THEN RETURN NULL; END IF;
+    RETURN trim(split_part(trim(parts[array_length(parts, 1)]), ' ', 1));
+EXCEPTION WHEN OTHERS THEN RETURN NULL; END;
+$$ LANGUAGE plpgsql IMMUTABLE;
+
+CREATE OR REPLACE FUNCTION text_to_int(t TEXT) RETURNS INTEGER AS $$
+BEGIN
+    IF t ~ '^[0-9]+$' THEN RETURN t::integer; END IF;
+    RETURN 0;
+EXCEPTION WHEN OTHERS THEN RETURN 0; END;
+$$ LANGUAGE plpgsql IMMUTABLE;
+
 -- ── Tables ──────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS carriers (
     id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
@@ -49,6 +67,13 @@ CREATE TABLE IF NOT EXISTS carriers (
     insurance_policies JSONB,
     crashes JSONB,
     inspections JSONB,
+    physical_state TEXT,
+    power_units_int INTEGER DEFAULT 0,
+    drivers_int INTEGER DEFAULT 0,
+    crash_count INTEGER DEFAULT 0,
+    inspection_count INTEGER DEFAULT 0,
+    oos_violation_total INTEGER DEFAULT 0,
+    years_in_business FLOAT DEFAULT 0,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
@@ -112,6 +137,9 @@ CREATE INDEX IF NOT EXISTS idx_carriers_mc_number ON carriers(mc_number);
 CREATE INDEX IF NOT EXISTS idx_carriers_dot_number ON carriers(dot_number);
 CREATE INDEX IF NOT EXISTS idx_carriers_created_at ON carriers(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_carriers_status ON carriers(status);
+CREATE INDEX IF NOT EXISTS idx_carriers_entity_type ON carriers(entity_type);
+CREATE INDEX IF NOT EXISTS idx_carriers_email ON carriers(email);
+CREATE INDEX IF NOT EXISTS idx_carriers_safety_rating ON carriers(safety_rating);
 
 -- Trigram indexes for fast ILIKE text search on carriers
 CREATE INDEX IF NOT EXISTS idx_carriers_legal_name_trgm ON carriers USING gin (legal_name gin_trgm_ops);
@@ -139,6 +167,30 @@ RETURNS TRIGGER AS $$ BEGIN NEW.updated_at = NOW(); RETURN NEW; END; $$ LANGUAGE
 DROP TRIGGER IF EXISTS update_carriers_updated_at ON carriers;
 CREATE TRIGGER update_carriers_updated_at BEFORE UPDATE ON carriers
     FOR EACH ROW EXECUTE FUNCTION update_carriers_updated_at();
+
+-- VIP OPTIMIZATION: Auto-populate optimized columns for fast filtering
+CREATE OR REPLACE FUNCTION carriers_auto_optimize()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.physical_state = extract_state(NEW.physical_address);
+    NEW.power_units_int = text_to_int(NEW.power_units);
+    NEW.drivers_int = text_to_int(NEW.drivers);
+    NEW.crash_count = jsonb_array_length(COALESCE(NEW.crashes, '[]'::jsonb));
+    NEW.inspection_count = jsonb_array_length(COALESCE(NEW.inspections, '[]'::jsonb));
+    NEW.oos_violation_total = (
+        SELECT COALESCE(SUM((elem->>'oosViolations')::int), 0)
+        FROM jsonb_array_elements(COALESCE(NEW.inspections, '[]'::jsonb)) elem
+    );
+    IF NEW.mcs150_date ~ '[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}' THEN
+        NEW.years_in_business = EXTRACT(YEAR FROM age(CURRENT_DATE, TO_DATE(NEW.mcs150_date, 'MM/DD/YYYY')));
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS carriers_optimize_trigger ON carriers;
+CREATE TRIGGER carriers_optimize_trigger BEFORE INSERT OR UPDATE ON carriers
+    FOR EACH ROW EXECUTE FUNCTION carriers_auto_optimize();
 
 CREATE OR REPLACE FUNCTION update_fmcsa_register_updated_at()
 RETURNS TRIGGER AS $$ BEGIN NEW.updated_at = NOW(); RETURN NEW; END; $$ LANGUAGE plpgsql;
@@ -363,6 +415,16 @@ async def connect_db() -> None:
     try:
         async with _pool.acquire() as conn:
             await conn.execute(_SCHEMA_SQL)
+            # Ensure optimized columns exist for existing databases
+            await conn.execute("""
+                ALTER TABLE carriers ADD COLUMN IF NOT EXISTS physical_state TEXT;
+                ALTER TABLE carriers ADD COLUMN IF NOT EXISTS power_units_int INTEGER DEFAULT 0;
+                ALTER TABLE carriers ADD COLUMN IF NOT EXISTS drivers_int INTEGER DEFAULT 0;
+                ALTER TABLE carriers ADD COLUMN IF NOT EXISTS crash_count INTEGER DEFAULT 0;
+                ALTER TABLE carriers ADD COLUMN IF NOT EXISTS inspection_count INTEGER DEFAULT 0;
+                ALTER TABLE carriers ADD COLUMN IF NOT EXISTS oos_violation_total INTEGER DEFAULT 0;
+                ALTER TABLE carriers ADD COLUMN IF NOT EXISTS years_in_business FLOAT DEFAULT 0;
+            """)
         print("[DB] Connected to PostgreSQL, schema initialized, pool created")
     except Exception as e:
         print(f"[DB] Connected to PostgreSQL, pool created (schema init skipped: {e})")
@@ -617,18 +679,67 @@ def _format_insurance_history(raw_filings) -> list[dict]:
 
 def _carrier_row_to_dict(row) -> dict:
     d = dict(row)
-    for key in ("basic_scores", "oos_rates", "insurance_policies", "inspections", "crashes"):
-        if key in d:
-            d[key] = _parse_jsonb(d[key])
-    if "insurance_history_filings" in d:
-        raw = _parse_jsonb(d["insurance_history_filings"])
-        d["insurance_history_filings"] = _format_insurance_history(raw)
-    for key in ("created_at", "updated_at"):
-        if key in d and d[key] is not None:
-            d[key] = d[key].isoformat()
-    if "id" in d and d["id"] is not None:
-        d["id"] = str(d["id"])
-    return d
+    # Map snake_case to camelCase for frontend
+    mapping = {
+        "mc_number": "mcNumber",
+        "dot_number": "dotNumber",
+        "legal_name": "legalName",
+        "dba_name": "dbaName",
+        "entity_type": "entityType",
+        "power_units": "powerUnits",
+        "non_cmv_units": "nonCmvUnits",
+        "physical_address": "physicalAddress",
+        "mailing_address": "mailingAddress",
+        "date_scraped": "dateScraped",
+        "mcs150_date": "mcs150Date",
+        "mcs150_mileage": "mcs150Mileage",
+        "operation_classification": "operationClassification",
+        "carrier_operation": "carrierOperation",
+        "cargo_carried": "cargoCarried",
+        "out_of_service_date": "outOfServiceDate",
+        "state_carrier_id": "stateCarrierId",
+        "safety_rating": "safetyRating",
+        "safety_rating_date": "safetyRatingDate",
+        "basic_scores": "basicScores",
+        "oos_rates": "oosRates",
+        "insurance_policies": "insurancePolicies",
+        "inspections": "inspections",
+        "crashes": "crashes",
+        "created_at": "createdAt",
+        "updated_at": "updatedAt",
+    }
+    
+    result = {}
+    for k, v in d.items():
+        new_key = mapping.get(k, k)
+        result[new_key] = v
+        
+    for key in ("basicScores", "oosRates", "insurancePolicies", "inspections", "crashes"):
+        if key in result:
+            result[key] = _parse_jsonb(result[key])
+            
+    if "insurance_history_filings" in result:
+        raw = _parse_jsonb(result["insurance_history_filings"])
+        result["insuranceHistoryFilings"] = _format_insurance_history(raw)
+        del result["insurance_history_filings"]
+        
+    if "inspections_list" in result:
+        result["inspections"] = _parse_jsonb(result["inspections_list"])
+        del result["inspections_list"]
+        
+    for key in ("createdAt", "updatedAt"):
+        if key in result and result[key] is not None:
+            if hasattr(result[key], "isoformat"):
+                result[key] = result[key].isoformat()
+                
+    if "id" in result and result["id"] is not None:
+        result["id"] = str(result["id"])
+        
+    # Standard mapping for common types
+    if "entityType" in result and result["entityType"]:
+        result["entityType"] = result["entityType"].upper()
+        
+    return result
 
 
 async def fetch_carriers(filters: dict) -> dict:
@@ -639,63 +750,61 @@ async def fetch_carriers(filters: dict) -> dict:
     idx = 1
 
     if filters.get("mc_number"):
-        conditions.append(f"mc_number ILIKE ${idx}")
+        conditions.append(f"c.mc_number ILIKE ${idx}")
         params.append(f"%{filters['mc_number']}%")
         idx += 1
 
     if filters.get("dot_number"):
-        conditions.append(f"dot_number ILIKE ${idx}")
+        conditions.append(f"c.dot_number ILIKE ${idx}")
         params.append(f"%{filters['dot_number']}%")
         idx += 1
 
     if filters.get("legal_name"):
-        conditions.append(f"legal_name ILIKE ${idx}")
+        # Use trigram index
+        conditions.append(f"c.legal_name ILIKE ${idx}")
         params.append(f"%{filters['legal_name']}%")
         idx += 1
 
     entity_type = filters.get("entity_type")
     if entity_type:
-        conditions.append(f"entity_type ILIKE ${idx}")
+        conditions.append(f"c.entity_type ILIKE ${idx}")
         params.append(f"%{entity_type}%")
         idx += 1
 
     active = filters.get("active")
     if active == "true":
-        conditions.append(f"status ILIKE ${idx}")
+        conditions.append(f"c.status ILIKE ${idx}")
         params.append("%AUTHORIZED%")
         idx += 1
-        conditions.append(f"status NOT ILIKE ${idx}")
+        conditions.append(f"c.status NOT ILIKE ${idx}")
         params.append("%NOT%")
         idx += 1
     elif active == "false":
-        conditions.append(f"(status ILIKE ${idx} OR status NOT ILIKE ${idx + 1})")
+        conditions.append(f"(c.status ILIKE ${idx} OR c.status NOT ILIKE ${idx + 1})")
         params.append("%NOT AUTHORIZED%")
         params.append("%AUTHORIZED%")
         idx += 2
 
     if filters.get("years_in_business_min"):
-        conditions.append(f"mcs150_date IS NOT NULL AND mcs150_date != '' AND mcs150_date != 'N/A' AND (NOW() - mcs150_date::date) >= make_interval(years => ${idx})")
-        params.append(int(filters["years_in_business_min"]))
+        conditions.append(f"c.years_in_business >= ${idx}")
+        params.append(float(filters["years_in_business_min"]))
         idx += 1
     if filters.get("years_in_business_max"):
-        conditions.append(f"mcs150_date IS NOT NULL AND mcs150_date != '' AND mcs150_date != 'N/A' AND (NOW() - mcs150_date::date) <= make_interval(years => ${idx})")
-        params.append(int(filters["years_in_business_max"]))
+        conditions.append(f"c.years_in_business <= ${idx}")
+        params.append(float(filters["years_in_business_max"]))
         idx += 1
 
     if filters.get("state"):
         states = filters["state"].split("|")
-        or_clauses = []
-        for s in states:
-            or_clauses.append(f"physical_address ILIKE ${idx}")
-            params.append(f"%, {s}%")
-            idx += 1
-        conditions.append(f"({' OR '.join(or_clauses)})")
+        conditions.append(f"c.physical_state = ANY(${idx})")
+        params.append(states)
+        idx += 1
 
     has_email = filters.get("has_email")
     if has_email == "true":
-        conditions.append("email IS NOT NULL AND email != ''")
+        conditions.append("c.email IS NOT NULL AND c.email != ''")
     elif has_email == "false":
-        conditions.append("(email IS NULL OR email = '')")
+        conditions.append("(c.email IS NULL OR c.email = '')")
 
     has_boc3 = filters.get("has_boc3")
     if has_boc3 == "true":
@@ -740,19 +849,19 @@ async def fetch_carriers(filters: dict) -> dict:
         conditions.append("NOT (cargo_carried @> ARRAY['Hazardous Materials'])")
 
     if filters.get("power_units_min"):
-        conditions.append(f"NULLIF(power_units, '')::int >= ${idx}")
+        conditions.append(f"c.power_units_int >= ${idx}")
         params.append(int(filters["power_units_min"]))
         idx += 1
     if filters.get("power_units_max"):
-        conditions.append(f"NULLIF(power_units, '')::int <= ${idx}")
+        conditions.append(f"c.power_units_int <= ${idx}")
         params.append(int(filters["power_units_max"]))
         idx += 1
     if filters.get("drivers_min"):
-        conditions.append(f"NULLIF(drivers, '')::int >= ${idx}")
+        conditions.append(f"c.drivers_int >= ${idx}")
         params.append(int(filters["drivers_min"]))
         idx += 1
     if filters.get("drivers_max"):
-        conditions.append(f"NULLIF(drivers, '')::int <= ${idx}")
+        conditions.append(f"c.drivers_int <= ${idx}")
         params.append(int(filters["drivers_max"]))
         idx += 1
 
@@ -896,26 +1005,20 @@ async def fetch_carriers(filters: dict) -> dict:
         idx += 1
 
     if filters.get("oos_min"):
-        conditions.append(
-            f"(SELECT COALESCE(SUM((elem->>'oosViolations')::int), 0) "
-            f"FROM jsonb_array_elements(COALESCE(inspections, '[]'::jsonb)) elem) >= ${idx}"
-        )
+        conditions.append(f"c.oos_violation_total >= ${idx}")
         params.append(int(filters["oos_min"]))
         idx += 1
     if filters.get("oos_max"):
-        conditions.append(
-            f"(SELECT COALESCE(SUM((elem->>'oosViolations')::int), 0) "
-            f"FROM jsonb_array_elements(COALESCE(inspections, '[]'::jsonb)) elem) <= ${idx}"
-        )
+        conditions.append(f"c.oos_violation_total <= ${idx}")
         params.append(int(filters["oos_max"]))
         idx += 1
 
     if filters.get("crashes_min"):
-        conditions.append(f"jsonb_array_length(COALESCE(crashes, '[]'::jsonb)) >= ${idx}")
+        conditions.append(f"c.crash_count >= ${idx}")
         params.append(int(filters["crashes_min"]))
         idx += 1
     if filters.get("crashes_max"):
-        conditions.append(f"jsonb_array_length(COALESCE(crashes, '[]'::jsonb)) <= ${idx}")
+        conditions.append(f"c.crash_count <= ${idx}")
         params.append(int(filters["crashes_max"]))
         idx += 1
 
@@ -923,7 +1026,7 @@ async def fetch_carriers(filters: dict) -> dict:
         conditions.append(
             f"(SELECT COALESCE(SUM(CASE WHEN elem->>'injuries' ~ '^[0-9]+$' "
             f"THEN (elem->>'injuries')::int ELSE 0 END), 0) "
-            f"FROM jsonb_array_elements(COALESCE(crashes, '[]'::jsonb)) elem) >= ${idx}"
+            f"FROM jsonb_array_elements(COALESCE(c.crashes, '[]'::jsonb)) elem) >= ${idx}"
         )
         params.append(int(filters["injuries_min"]))
         idx += 1
@@ -931,7 +1034,7 @@ async def fetch_carriers(filters: dict) -> dict:
         conditions.append(
             f"(SELECT COALESCE(SUM(CASE WHEN elem->>'injuries' ~ '^[0-9]+$' "
             f"THEN (elem->>'injuries')::int ELSE 0 END), 0) "
-            f"FROM jsonb_array_elements(COALESCE(crashes, '[]'::jsonb)) elem) <= ${idx}"
+            f"FROM jsonb_array_elements(COALESCE(c.crashes, '[]'::jsonb)) elem) <= ${idx}"
         )
         params.append(int(filters["injuries_max"]))
         idx += 1
@@ -939,7 +1042,7 @@ async def fetch_carriers(filters: dict) -> dict:
     if filters.get("fatalities_min"):
         conditions.append(
             f"(SELECT COALESCE(COUNT(*), 0) "
-            f"FROM jsonb_array_elements(COALESCE(crashes, '[]'::jsonb)) elem "
+            f"FROM jsonb_array_elements(COALESCE(c.crashes, '[]'::jsonb)) elem "
             f"WHERE elem->>'fatal' IS NOT NULL AND elem->>'fatal' NOT IN ('No', '0', '', 'N/A')) >= ${idx}"
         )
         params.append(int(filters["fatalities_min"]))
@@ -947,19 +1050,36 @@ async def fetch_carriers(filters: dict) -> dict:
     if filters.get("fatalities_max"):
         conditions.append(
             f"(SELECT COALESCE(COUNT(*), 0) "
-            f"FROM jsonb_array_elements(COALESCE(crashes, '[]'::jsonb)) elem "
+            f"FROM jsonb_array_elements(COALESCE(c.crashes, '[]'::jsonb)) elem "
             f"WHERE elem->>'fatal' IS NOT NULL AND elem->>'fatal' NOT IN ('No', '0', '', 'N/A')) <= ${idx}"
         )
         params.append(int(filters["fatalities_max"]))
         idx += 1
 
     if filters.get("inspections_min"):
-        conditions.append(f"jsonb_array_length(COALESCE(inspections, '[]'::jsonb)) >= ${idx}")
+        conditions.append(f"c.inspection_count >= ${idx}")
         params.append(int(filters["inspections_min"]))
         idx += 1
     if filters.get("inspections_max"):
-        conditions.append(f"jsonb_array_length(COALESCE(inspections, '[]'::jsonb)) <= ${idx}")
+        conditions.append(f"c.inspection_count <= ${idx}")
         params.append(int(filters["inspections_max"]))
+        idx += 1
+
+    if filters.get("toway_min"):
+        conditions.append(
+            f"(SELECT COALESCE(COUNT(*), 0) "
+            f"FROM jsonb_array_elements(COALESCE(c.crashes, '[]'::jsonb)) elem "
+            f"WHERE elem->>'towaway' IS NOT NULL AND elem->>'towaway' NOT IN ('No', '0', '', 'N/A')) >= ${idx}"
+        )
+        params.append(int(filters["toway_min"]))
+        idx += 1
+    if filters.get("toway_max"):
+        conditions.append(
+            f"(SELECT COALESCE(COUNT(*), 0) "
+            f"FROM jsonb_array_elements(COALESCE(c.crashes, '[]'::jsonb)) elem "
+            f"WHERE elem->>'towaway' IS NOT NULL AND elem->>'towaway' NOT IN ('No', '0', '', 'N/A')) <= ${idx}"
+        )
+        params.append(int(filters["toway_max"]))
         idx += 1
 
     # ── Insurance Company filter ──────────────────────────────────────────
@@ -1107,46 +1227,56 @@ async def fetch_carriers(filters: dict) -> dict:
 
     offset_val = int(filters.get("offset", 0))
 
-    _LIST_COLS = "c.*"
+    _LIGHT_COLS = """
+        c.id, c.mc_number, c.dot_number, c.legal_name, c.dba_name,
+        c.physical_address, c.physical_state, c.phone, c.email,
+        c.status, c.entity_type, c.power_units, c.drivers,
+        c.power_units_int, c.drivers_int,
+        c.mcs150_date, c.mcs150_mileage, c.safety_rating, c.safety_rating_date,
+        c.operation_classification, c.carrier_operation, c.cargo_carried,
+        c.crash_count, c.inspection_count, c.oos_violation_total,
+        c.years_in_business, c.out_of_service_date, c.state_carrier_id,
+        c.non_cmv_units, c.mailing_address, c.date_scraped, c.duns_number,
+        c.basic_scores, c.oos_rates,
+        c.created_at, c.updated_at
+    """
 
-    # Use LEFT JOIN LATERAL to aggregate insurance_history per carrier
-    # in a single pass instead of a correlated subquery per row.
+    # Skip ORDER BY if there are filters to avoid massive memory sorts on 4M+ rows
+    order_clause = "ORDER BY c.created_at DESC" if not is_filtered else "ORDER BY c.id DESC"
+
     query = f"""
-        SELECT {_LIST_COLS},
-          COALESCE(ih_agg.filings, '[]'::jsonb) AS insurance_history_filings
+        SELECT {_LIGHT_COLS}
         FROM carriers c
-        LEFT JOIN LATERAL (
-            SELECT jsonb_agg(jsonb_build_object(
-              'ins_type_desc', ih.ins_type_desc,
-              'max_cov_amount', ih.max_cov_amount,
-              'underl_lim_amount', ih.underl_lim_amount,
-              'policy_no', ih.policy_no,
-              'effective_date', ih.effective_date,
-              'ins_form_code', ih.ins_form_code,
-              'name_company', ih.name_company,
-              'trans_date', ih.trans_date,
-              'cancl_effective_date', ih.cancl_effective_date
-            ) ORDER BY ih.effective_date DESC) AS filings
-            FROM insurance_history ih
-            WHERE ih.docket_number = 'MC' || c.mc_number
-        ) ih_agg ON true
         WHERE {where}
-        ORDER BY c.created_at DESC
+        {order_clause}
         LIMIT {limit_val} OFFSET {offset_val}
     """
 
-    count_query = f"""
-        SELECT COUNT(*) as cnt FROM carriers
-        WHERE {where}
-    """
-
     try:
-        # Run data + count queries in parallel for ~2x speedup
-        rows, count_row = await asyncio.gather(
-            pool.fetch(query, *params),
-            pool.fetchrow(count_query, *params),
-        )
-        filtered_count = count_row["cnt"] if count_row else 0
+        if is_filtered:
+
+            # For filtered: run data query + fast EXPLAIN estimate in parallel
+            explain_query = f"EXPLAIN (FORMAT JSON) SELECT 1 FROM carriers c WHERE {where}"
+            
+            rows, explain_rows = await asyncio.gather(
+                pool.fetch(query, *params),
+                pool.fetch(explain_query, *params),
+            )
+            
+            try:
+                plan = json.loads(explain_rows[0][0])
+                filtered_count = plan[0]['Plan']['Plan Rows']
+                filtered_count = max(int(filtered_count), len(rows))
+            except Exception:
+                filtered_count = len(rows)
+        else:
+            # For unfiltered: use pg_class reltuples (instant)
+            rows, count_row = await asyncio.gather(
+                pool.fetch(query, *params),
+                pool.fetchrow("SELECT reltuples::bigint AS cnt FROM pg_class WHERE relname = 'carriers'"),
+            )
+            filtered_count = count_row["cnt"] if count_row else 0
+            
         return {
             "data": [_carrier_row_to_dict(row) for row in rows],
             "filtered_count": filtered_count,
@@ -1154,6 +1284,7 @@ async def fetch_carriers(filters: dict) -> dict:
     except Exception as e:
         print(f"[DB] Error fetching carriers: {e}")
         return {"data": [], "filtered_count": 0}
+
 
 
 async def delete_carrier(mc_number: str) -> bool:
@@ -1171,6 +1302,11 @@ async def delete_carrier(mc_number: str) -> bool:
 async def get_carrier_count() -> int:
     pool = get_pool()
     try:
+        # Faster estimation for total count using pg_class
+        row = await pool.fetchrow("SELECT reltuples::bigint AS cnt FROM pg_class WHERE relname = 'carriers'")
+        if row and row["cnt"] > 0:
+            return row["cnt"]
+        # Fallback for small tables or if statistics are not yet gathered
         row = await pool.fetchrow("SELECT COUNT(*) as cnt FROM carriers")
         return row["cnt"] if row else 0
     except Exception as e:
@@ -1178,50 +1314,70 @@ async def get_carrier_count() -> int:
         return 0
 
 
+# In-memory cache for dashboard stats
+_dashboard_stats_cache = {"data": None, "timestamp": 0}
+_STATS_CACHE_TTL = 600  # 10 minutes
+
 async def get_carrier_dashboard_stats() -> dict:
+    import time
+    global _dashboard_stats_cache
+    
+    # Return cached stats if valid
+    now = time.time()
+    if _dashboard_stats_cache["data"] and (now - _dashboard_stats_cache["timestamp"]) < _STATS_CACHE_TTL:
+        return _dashboard_stats_cache["data"]
+
     pool = get_pool()
     try:
-        row = await pool.fetchrow("""
-            SELECT
-                COUNT(*) AS total,
-                COUNT(*) FILTER (WHERE status ILIKE '%AUTHORIZED%' AND status NOT ILIKE '%NOT%') AS active_carriers,
-                COUNT(*) FILTER (WHERE entity_type ILIKE '%BROKER%') AS brokers,
-                COUNT(*) FILTER (WHERE email IS NOT NULL AND email != '') AS with_email,
-                COUNT(*) FILTER (WHERE safety_rating IS NOT NULL AND safety_rating != '') AS with_safety_rating,
-                COUNT(*) FILTER (WHERE insurance_policies IS NOT NULL AND jsonb_array_length(insurance_policies) > 0) AS with_insurance,
-                COUNT(*) FILTER (WHERE inspections IS NOT NULL AND jsonb_array_length(inspections) > 0) AS with_inspections,
-                COUNT(*) FILTER (WHERE crashes IS NOT NULL AND jsonb_array_length(crashes) > 0) AS with_crashes,
-                COUNT(*) FILTER (WHERE status ILIKE '%NOT AUTHORIZED%') AS not_authorized
-            FROM carriers
-        """)
-        if not row:
-            return {
-                "total": 0, "active_carriers": 0, "brokers": 0,
-                "with_email": 0, "email_rate": "0",
-                "with_safety_rating": 0, "with_insurance": 0,
-                "with_inspections": 0, "with_crashes": 0,
-                "not_authorized": 0, "other": 0,
-            }
-        total = row["total"]
-        active = row["active_carriers"]
-        not_auth = row["not_authorized"]
-        with_email = row["with_email"]
+        # Run everything in parallel for maximum performance
+        total_task = pool.fetchrow("SELECT reltuples::bigint AS cnt FROM pg_class WHERE relname = 'carriers'")
+        inspections_task = pool.fetchrow("SELECT reltuples::bigint AS cnt FROM pg_class WHERE relname = 'inspections'")
+        insurance_task = pool.fetchrow("SELECT reltuples::bigint AS cnt FROM pg_class WHERE relname = 'insurance_history'")
+        
+        # Parallel sub-counts
+        active_task = pool.fetchval("SELECT COUNT(*) FROM carriers WHERE status ILIKE '%AUTHORIZED%' AND status NOT ILIKE '%NOT%'")
+        broker_task = pool.fetchval("SELECT COUNT(*) FROM carriers WHERE entity_type ILIKE '%BROKER%'")
+        email_task = pool.fetchval("SELECT COUNT(*) FROM carriers WHERE email IS NOT NULL AND email != ''")
+        safety_task = pool.fetchval("SELECT COUNT(*) FROM carriers WHERE safety_rating IS NOT NULL AND safety_rating != ''")
+        crash_task = pool.fetchval("SELECT COUNT(*) FROM carriers WHERE crash_count > 0")
+        not_auth_task = pool.fetchval("SELECT COUNT(*) FROM carriers WHERE status ILIKE '%NOT AUTHORIZED%'")
+
+        results = await asyncio.gather(
+            total_task, inspections_task, insurance_task,
+            active_task, broker_task, email_task, safety_task, crash_task, not_auth_task
+        )
+        
+        total_row, insp_row, ins_row, active, brokers, with_email, with_safety, with_crashes, not_auth = results
+
+        total = total_row["cnt"] if total_row and total_row["cnt"] > 0 else 0
+        if total == 0: # Fallback
+            total = await pool.fetchval("SELECT COUNT(*) FROM carriers")
+            
+        ins_cnt = ins_row["cnt"] if ins_row and ins_row["cnt"] > 0 else 0
+        insp_cnt = insp_row["cnt"] if insp_row and insp_row["cnt"] > 0 else 0
+        
         email_rate = f"{(with_email / total * 100):.1f}" if total > 0 else "0"
-        return {
+        
+        data = {
             "total": total,
-            "active_carriers": active,
-            "brokers": row["brokers"],
-            "with_email": with_email,
+            "active_carriers": active or 0,
+            "brokers": brokers or 0,
+            "with_email": with_email or 0,
             "email_rate": email_rate,
-            "with_safety_rating": row["with_safety_rating"],
-            "with_insurance": row["with_insurance"],
-            "with_inspections": row["with_inspections"],
-            "with_crashes": row["with_crashes"],
-            "not_authorized": not_auth,
-            "other": total - active - not_auth,
+            "with_safety_rating": with_safety or 0,
+            "with_insurance": ins_cnt,
+            "with_inspections": insp_cnt,
+            "with_crashes": with_crashes or 0,
+            "not_authorized": not_auth or 0,
+            "other": max(0, total - (active or 0) - (not_auth or 0)),
         }
+        
+        # Update cache
+        _dashboard_stats_cache = {"data": data, "timestamp": time.time()}
+        return data
     except Exception as e:
         print(f"[DB] Error getting dashboard stats: {e}")
+        # DON'T cache on error
         return {
             "total": 0, "active_carriers": 0, "brokers": 0,
             "with_email": 0, "email_rate": "0",
@@ -1668,9 +1824,14 @@ async def fetch_new_ventures(filters: dict) -> list[dict]:
         conditions.append("(email_address IS NULL OR email_address = '')")
 
     if filters.get("carrier_operation"):
-        conditions.append(f"carrier_operation ILIKE ${idx}")
-        params.append(f"%{filters['carrier_operation']}%")
-        idx += 1
+        ops = [o.strip() for o in filters["carrier_operation"].split("|") if o.strip()]
+        if not ops:
+            ops = [o.strip() for o in filters["carrier_operation"].split(",") if o.strip()]
+        
+        if ops:
+            conditions.append(f"carrier_operation && ${idx}::text[]")
+            params.append(ops)
+            idx += 1
 
     if filters.get("hazmat"):
         if filters["hazmat"] == "true":
@@ -1842,4 +2003,30 @@ async def fetch_insurance_history(mc_number: str) -> list[dict]:
         return results
     except Exception as e:
         print(f"[DB] Error fetching insurance history for MC {mc_number}: {e}")
+        return []
+
+async def fetch_inspections(dot_number: str) -> list[dict]:
+    pool = get_pool()
+    try:
+        rows = await pool.fetch(
+            """
+            SELECT unique_id, report_number, report_state, dot_number, insp_date,
+                   insp_level_id, county_code_state, time_weight, driver_oos_total,
+                   vehicle_oos_total, total_hazmat_sent, oos_total, hazmat_oos_total,
+                   hazmat_placard_req, unit_type_desc, unit_make, unit_license,
+                   unit_license_state, vin, unit_decal_number, unit_type_desc2,
+                   unit_make2, unit_license2, unit_license_state2, vin2,
+                   unit_decal_number2, unsafe_insp, fatigued_insp, dr_fitness_insp,
+                   subt_alcohol_insp, vh_maint_insp, hm_insp, basic_viol,
+                   unsafe_viol, fatigued_viol, dr_fitness_viol, subt_alcohol_viol,
+                   vh_maint_viol, hm_viol
+            FROM inspections
+            WHERE dot_number = $1
+            ORDER BY insp_date DESC
+            """,
+            dot_number,
+        )
+        return [dict(row) for row in rows]
+    except Exception as e:
+        print(f"[DB] Error fetching inspections for DOT {dot_number}: {e}")
         return []
